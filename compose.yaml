@@ -1,14 +1,14 @@
 # Local Postgres for development and tests. Not how taisks runs on the cluster
-# (there it is the CNPG cluster tasks-db in the tasks / tasks-dev namespace).
+# (there it is the CNPG cluster taisks-db in the taisks / taisks-dev namespace).
 #   docker compose up -d
-#   export TAISKS_DSN=postgresql://tasks:tasks@localhost:54330/tasks
+#   export TAISKS_DSN=postgresql://taisks:taisks@localhost:54330/taisks
 services:
   db:
     image: postgres:19
     environment:
-      POSTGRES_USER: tasks
-      POSTGRES_PASSWORD: tasks
-      POSTGRES_DB: tasks
+      POSTGRES_USER: taisks
+      POSTGRES_PASSWORD: taisks
+      POSTGRES_DB: taisks
     ports:
       # belt's dev database is on 54329.
       - "127.0.0.1:54330:5432"
@@ -16,7 +16,7 @@ services:
       # Images from 18 on keep data in /var/lib/postgresql/<major>/docker.
       - taisks-pg19:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tasks -d tasks"]
+      test: ["CMD-SHELL", "pg_isready -U taisks -d taisks"]
       interval: 2s
       timeout: 2s
       retries: 30

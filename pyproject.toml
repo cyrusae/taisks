@@ -3,6 +3,7 @@ name = "taisks"
 version = "0.0.1"
 description = "Self-hosted to-do server with an MCP front door and a controlled tag vocabulary."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
 ]

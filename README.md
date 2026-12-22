@@ -11,7 +11,7 @@ Scaffold only. Nothing is built yet.
 ## Related repos
 
 - [rtfc](../rtfc): the Discord approval bot. New tags are approved through it (`docs/CONTRACT.md` there is the caller's guide).
-- [infra](../infra): Flux manifests. taisks deploys to the `tasks` namespace with the `components/otel` telemetry contract; its database is the CNPG cluster `tasks-db`.
+- [infra](../infra): Flux manifests. taisks deploys to the `taisks` namespace with the `components/otel` telemetry contract; its database is the CNPG cluster `taisks-db`.
 
 ## Development
 
