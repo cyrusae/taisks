@@ -1,0 +1,27 @@
+[project]
+name = "taisks"
+version = "0.0.1"
+description = "Self-hosted to-do server with an MCP front door and a controlled tag vocabulary."
+readme = "README.md"
+authors = [
+    { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "ruff>=0.17",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]

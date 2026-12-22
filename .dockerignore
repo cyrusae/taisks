@@ -1,0 +1,10 @@
+# Only pyproject.toml, uv.lock, README.md, src/ and migrations/ go into the image.
+.git
+.venv
+k8s
+scripts
+tests
+skaffold.yaml
+compose.yaml
+**/__pycache__
+.env
