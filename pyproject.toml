@@ -8,7 +8,21 @@ authors = [
     { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "httpx2>=2.18.1",
+    "mcp>=2.4.0",
+    "opentelemetry-api>=1.46.2",
+    "psycopg[binary,pool]>=3.3.10",
+    "uvicorn>=0.58.0",
+]
+
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-distro>=0.67b2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+    "opentelemetry-instrumentation-psycopg>=0.67b2",
+    "opentelemetry-instrumentation-starlette>=0.67b2",
+]
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
@@ -16,6 +30,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "opentelemetry-sdk>=1.46.2",
     "pytest>=9.2",
     "ruff>=0.17",
 ]

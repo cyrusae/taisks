@@ -1,0 +1,59 @@
+# Alerts from taisks's own OTLP metrics (README.md, "Telemetry").
+# Not applied by Skaffold: a dev copy coming and going should not page anyone.
+# When taisks launches on Flux this file moves to cyrusae/infra apps/taisks/.
+# The release label is what kube-prometheus-stack's ruleSelector matches; the
+# environment filter keeps Skaffold runs out of it.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: taisks
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: homelab.taisks
+      rules:
+        - alert: TaisksSweepStopped
+          # The sweep runs every minute and needs the database, so a stale
+          # gauge means the process is stuck or Postgres is unreachable.
+          expr: time() - max(taisks_sweep_last_success_seconds{job="taisks",deployment_environment_name="prod"}) > 600
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: taisks has not finished its background sweep for 10 minutes
+            description: >-
+              Last sweep {{ $value | humanizeDuration }} ago. Agents probably
+              cannot read or write to-dos either. Check the pod log, then the
+              taisks-db Cluster.
+        - alert: TaisksNotReporting
+          # Covers "not running" and "telemetry not reaching Prometheus".
+          expr: absent(taisks_sweep_last_success_seconds{job="taisks",deployment_environment_name="prod"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: taisks has reported nothing for 15 minutes
+            description: >-
+              Either taisks is down or its metrics are not reaching Prometheus.
+              While it is down no agent can see or change the to-dos.
+        - alert: TaisksTagsWaiting
+          expr: max(taisks_tags_pending{job="taisks",deployment_environment_name="prod"}) > 0
+          for: 24h
+          labels:
+            severity: info
+          annotations:
+            summary: A proposed tag has been waiting for you for a day
+            description: >-
+              {{ $value }} proposed tags are pending. Their cards are in the
+              approval channel; `python -m taisks.tags pending` lists them.
+        - alert: TaisksUnknownCredential
+          expr: >-
+            increase(taisks_auth_rejected_total{job="taisks",deployment_environment_name="prod"}[15m]) > 5
+          labels:
+            severity: warning
+          annotations:
+            summary: Something keeps calling taisks without a valid token
+            description: >-
+              {{ $value | humanize }} requests were rejected in 15 minutes.
+              Usually a client whose token was revoked or mistyped.

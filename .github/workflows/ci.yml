@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      # The tests need a real Postgres; they make their own taisks_test database.
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: taisks
+          POSTGRES_PASSWORD: taisks
+          POSTGRES_DB: taisks
+        ports:
+          - 54330:5432
+        options: >-
+          --health-cmd "pg_isready -U taisks -d taisks"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest -q

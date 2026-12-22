@@ -1,0 +1,26 @@
+# A starting vocabulary, loaded with:  uv run python -m taisks.tags load seed.toml
+# Copy to seed.toml (git-ignored: your real tags say a lot about your life).
+# Parents come before children. Every tag here is added as approved.
+
+# Activity tags are flat: nothing nests under them. An item carries an activity
+# tag and a topic tag ("email" + "projects/garden"), never "email/garden".
+[[tag]]
+path = "email"
+note = "One item per message to write or answer."
+flat = true
+
+[[tag]]
+path = "read"
+note = "Papers, chapters, the reading backlog."
+flat = true
+
+# Topic tags nest. A tag's doc is where its real documentation lives; items
+# under it inherit that link.
+[[tag]]
+path = "projects"
+note = "Things being built."
+
+[[tag]]
+path = "projects/garden"
+note = "The raised beds and the irrigation timer."
+doc = "https://example.com/notes/garden"

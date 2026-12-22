@@ -1,0 +1,34 @@
+# Dev loop for taisks: `skaffold dev` builds on Babbage, pushes to the in-cluster
+# registry, deploys to the taisks-dev namespace and forwards localhost:8000.
+# Needs the taisks-db Cluster in taisks-dev first: README.md, "On the cluster".
+apiVersion: skaffold/v4beta14
+kind: Config
+metadata:
+  name: taisks
+build:
+  local:
+    # The cluster pulls from registry.dawnfire.casa, so always push,
+    # whatever kube context Skaffold thinks it's on.
+    push: true
+  artifacts:
+    - image: registry.dawnfire.casa/taisks
+      custom:
+        buildCommand: ./scripts/build-image.sh
+        dependencies:
+          # Rebuild when anything the Dockerfile copies changes
+          # (.dockerignore keeps k8s/ and tests/ out).
+          dockerfile:
+            path: Dockerfile
+manifests:
+  rawYaml:
+    - k8s/namespace.yaml
+    - k8s/deployment.yaml
+    - k8s/service.yaml
+deploy:
+  kubectl: {}
+portForward:
+  - resourceType: service
+    resourceName: taisks
+    namespace: taisks-dev
+    port: 8000
+    localPort: 8000

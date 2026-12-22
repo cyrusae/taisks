@@ -1,0 +1,9 @@
+# In dev this file owns the namespace only until the Flux-owned taisks-dev
+# database lands there (cyrusae/infra apps/taisks-dev); after that, drop it
+# from skaffold.yaml so `skaffold delete` cannot take the database with it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: taisks-dev
+  labels:
+    app.kubernetes.io/part-of: taisks

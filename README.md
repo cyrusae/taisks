@@ -2,22 +2,179 @@
 
 A self-hosted to-do server with an MCP front door, so several agents can read and write the same to-dos. Items are tagged from a controlled vocabulary that only its owner can extend, every write is attributed to the client that made it, and a write based on a stale read is refused.
 
-The design lives in Notion under Homelab, "Task server: design spec". Where that page is silent, [Taskaid's docs](https://taskaid.ai/docs) are the reference; where the two disagree, the spec wins.
+The design lives in Notion under Homelab, "Task server: design spec", with the starting vocabulary on its subpage "Seed tags for taisks". Where those are silent, [Taskaid's docs](https://taskaid.ai/docs) are the reference; where they disagree, the spec wins. This README covers what the code does and where it had to pick an answer the pages leave open.
 
 ## Status
 
-Scaffold only. Nothing is built yet.
+A prototype that runs locally and in a container. It has not run on the cluster.
 
-## Related repos
+| | State |
+| --- | --- |
+| Schema, the seven tools, version tracking, blocking, tag rules | Written, with tests against a real Postgres (`uv run pytest`) |
+| MCP over streamable HTTP | Tested end to end with the MCP SDK's own client, including from the built image |
+| Tag approvals through [rtfc](../rtfc) | Caller side written and tested against a stand-in bot. The card validates against rtfc's contract models and renders with rtfc's code. Not run against a live bot: rtfc needs a `[callers.taisks]` entry first |
+| Telemetry | Spans and metrics confirmed with the console exporter in the container. Nothing has reached Alloy, Tempo or Prometheus |
+| Deployment | Dev manifests and a Skaffold config exist and are unrun. They expect the `taisks-db` CloudNativePG Cluster, which does not exist yet |
+| Not built | OAuth and the public endpoint, Discord quick capture and notifications, the glance view, connecting Duet (handoff steps 7 to 10) |
 
-- [rtfc](../rtfc): the Discord approval bot. New tags are approved through it (`docs/CONTRACT.md` there is the caller's guide).
-- [infra](../infra): Flux manifests. taisks deploys to the `taisks` namespace with the `components/otel` telemetry contract; its database is the CNPG cluster `taisks-db`.
+## What it does
+
+**Items** are one thing to do each, with a `kind`: `task` (the owner's) or `external` (the world's: a reply arrives, the wifi comes back). An item has an optional note, doc link, scheduled `day`, tags, and a list of items it waits on.
+
+**Tags** are slash-separated paths (`research/lab/paper-a`). A query for a tag includes everything under it. Tags come in two kinds. Topic tags nest. Activity tags (`email`, `write`) are flat: nothing nests under them, and an item carries an activity tag and a topic tag together. An item can only carry a tag that is in the vocabulary, and only the owner adds to the vocabulary.
+
+**The tools:**
+
+| Tool | Does |
+| --- | --- |
+| `search_items` | Compact rows by view (`today`, `ask_about`, `anytime`, `upcoming`, `blocked`, `untriaged`), `tags_all`, `tags_any`, kind, day range and text. Paginated |
+| `view_item` | One item in full, with both directions of blocking, the docs its tags point at, and its latest comments |
+| `list_tags` | The vocabulary with scope notes, most recently used first; dormant tags hidden unless asked for |
+| `save_item` | Create (no `ref`) or change (with `ref`). Left out keeps a field; `null` clears it. Lists change through `add_*` and `remove_*` |
+| `finish_item` | Finish as `done` or `dropped`, and report what that freed or flagged |
+| `comment_item` | Append to an item's log. Never edited |
+| `propose_tag` | Ask the owner for a new tag. It is usable at once and comes off its items if rejected |
+
+Nothing deletes. The spec says "eight tools" and lists these seven.
+
+**Refusals** all have one shape, returned as a tool error:
+
+```json
+{"error": {"code": "stale_version", "message": "…", "item": {…}, "suggestions": […]}}
+```
+
+`item` is the item's current state, where there is one. Codes from the spec: `unknown_tag`, `stale_version`, `not_read`, `cycle`, `evidence_required`, `watch_on_task`, `not_found`, `tag_exists`. Added while building: `invalid` (a missing or malformed argument), `archived`, `missing_parent`, `flat_parent`, `forbidden` (a read-only client called a writing tool).
+
+### Versions
+
+Every item has a version that goes up on each change. The server records, per MCP session, the version of every item that session was shown: by `view_item`, in a `search_items` row, in the answer to its own save, or attached to a refusal. Changing a field, removing a blocker and finishing are checked against that record, so an agent never types a version. A session that has not read the item gets `not_read`; one that read an older version gets `stale_version`. Both carry the current state and count as a read, so sending the same call again works if the agent still means it. Adding tags or blockers, commenting and creating are never checked. `if_version` overrides the record.
+
+A session is the client's name plus the `Mcp-Session-Id` header. A client that reconnects gets a new session and has read nothing, which costs it one extra call. Read records older than a week are forgotten.
+
+### Blocking
+
+Blocking is always between items. An item is blocked while anything it waits on is not `done`. When a blocker is finished as `done`, `finish_item` returns the items that are now free. When it is finished as `dropped`, its dependents stay out of Today and are flagged `blocker_dropped`: they appear in `ask_about` until someone removes the dropped blocker or replans. A save that would make a loop is refused.
+
+Finishing an `external` item needs `evidence`: what was seen, and where.
+
+### Choices the spec leaves open
+
+- **`today` holds tasks only.** External items whose check-back day has come are in `ask_about`, not in both.
+- **`triaged` defaults to true** on `save_item`: an agent filing an item deliberately has looked at it. Quick capture, when it exists, sets it false. An item that loses a rejected tag goes back to false.
+- **Tag paths are lowercase.** Any case is accepted on input and stored lowercase, so `Email` and `email` are one tag.
+- **A tag counts as used when anything under it is**, so a parent does not go dormant ahead of its children.
+- **A parent must exist before a child is proposed**, and must be approved before the child is. Rejecting a pending tag rejects the pending tags under it.
+- **`day` takes relative values** (`today`, `tomorrow`, `P3D`, `P2W`) as well as dates, because an agent often does not know the owner's date. Search results include today's date in the owner's time zone.
+- **Notes hold 2,000 characters.** The spec says to keep them short; the refusal says to put the long version in Notion.
+- **Results are ordered** scheduled first, earliest day first, then unscheduled, oldest first.
+- **Archived items** (finished more than 30 days ago) drop out of every search, can still be read by ref, and cannot be reopened.
+- **Changes are announced** with `pg_notify` on the channel `taisks` (event name, refs and client names; never item text), for the Discord side to listen to later.
+
+## Clients and attribution
+
+Every request to `/mcp` needs a bearer token. Tokens belong to named clients, and the name is what gets stamped on what the client writes (`created_by`, `updated_by`, comment authors). Nothing a model says about itself is used.
+
+```sh
+uv run python -m taisks.clients add claude-code --write   # prints the token once
+uv run python -m taisks.clients add glance                # read-only
+uv run python -m taisks.clients list
+uv run python -m taisks.clients revoke claude-code        # takes effect within 30 seconds
+```
+
+This stands in for OAuth, which comes with the public endpoint. The name is a plain column, so an OAuth client's registered name fills the same place.
+
+## The vocabulary (owner only)
+
+No tool reaches any of this.
+
+```sh
+uv run python -m taisks.tags load seed.toml     # add a file of tags as approved
+uv run python -m taisks.tags list [--all]
+uv run python -m taisks.tags pending            # proposals waiting for you
+uv run python -m taisks.tags approve dev/newthing
+uv run python -m taisks.tags reject dev/newthing
+uv run python -m taisks.tags add fun/chess --note "Games and study." [--doc URL] [--flat]
+```
+
+`seed.toml` is git-ignored, because a real vocabulary says a lot about its owner. `seed.example.toml` shows the format.
+
+### Approvals through rtfc
+
+With `TAISKS_BOT_URL` and `TAISKS_BOT_TOKEN` set, `propose_tag` posts a card through the approval bot, and the bot delivers your tap to `POST /approvals/taps`. The card shows the proposal exactly as it will be stored, its parent, any close matches, an example item, and the agent's reason last, labelled as agent-written. Approve and Reject are the only buttons.
+
+- If the bot is down, the tag is still created as pending, and the sweep posts the card within a minute of the bot coming back.
+- A tap on a card for an older version, or a second tap, changes nothing.
+- A decision made from the command line, or one that follows from rejecting a parent, is written onto the card by the sweep.
+
+rtfc's side, in its config and secrets:
+
+```toml
+[callers.taisks]
+channel = 0                                   # or omit to use the fallback channel
+tap_url = "http://taisks.taisks.svc:8000/approvals/taps"
+token_env = "RTFC_TOKEN_TAISKS"               # = TAISKS_BOT_TOKEN here
+tap_token_env = "RTFC_TAP_TOKEN_TAISKS"       # = TAISKS_TAP_TOKEN here
+```
 
 ## Development
 
 ```sh
-docker compose up -d     # Postgres 19 on localhost:54330
+docker compose up -d             # Postgres 19 on localhost:54330
 uv sync
-uv run pytest
-uv run ruff check .
+uv run pytest                    # makes and uses its own taisks_test database
+uv run ruff check . && uv run ruff format --check .
+
+uv run python -m taisks.tags load seed.toml
+uv run python -m taisks.clients add claude-code --write
+uv run --env-file .env uvicorn taisks.app:create_app --factory --port 8000
 ```
+
+The server applies migrations when it starts. To use it from Claude Code, copy `.mcp.json.example` to `.mcp.json` (git-ignored) and export `TAISKS_TOKEN`.
+
+Settings are environment variables; `.env.example` lists them all.
+
+### Layout
+
+```
+migrations/         plain SQL, applied in name order
+src/taisks/
+  store.py          everything the tools do, as functions over a connection
+  tools.py          tool names, descriptions and schemas; dispatch to the store
+  app.py            the service: /mcp, client auth, /approvals/taps, probes, the sweep
+  approvals.py      the tag-approval card, taps, and keeping cards current
+  bot.py            HTTP client for rtfc
+  clients.py        client tokens (CLI)
+  tags.py           the owner's vocabulary commands (CLI)
+  telemetry.py      every OpenTelemetry call: spans, metrics, JSON logs
+  errors.py         refusal codes and their one shape
+  db.py             connection, pool, migrations
+k8s/                dev manifests for taisks-dev, and the alert rules
+```
+
+### On the cluster
+
+`skaffold dev` works as in belt and rtfc (same builder and registry; belt's README has the one-time setup). It needs, in `taisks-dev`:
+
+1. The `taisks-db` CloudNativePG Cluster, which generates the `taisks-db-app` Secret the Deployment reads its connection string from.
+2. Optionally the `taisks-secrets` Secret (`k8s/secret.example.yaml`) for the approval bot.
+
+Run one replica only: MCP sessions are held in memory. The Service has no Ingress. When a public route is added it must expose `/mcp` and nothing else, because `/approvals/taps` is for the bot alone.
+
+Commands that need the database run in the pod: `kubectl -n taisks-dev exec deploy/taisks -- python -m taisks.tags pending`.
+
+## Telemetry
+
+The image starts under `opentelemetry-instrument`. Traces and metrics go to `OTEL_EXPORTER_OTLP_ENDPOINT`; logs stay on stdout as JSON with `level`, `trace_id` and `span_id`.
+
+A tool call is one trace: `POST /mcp`, the SDK's `tools/call <name>`, then `taisks.tool <name>` with the client, the item's ref and how the call ended, then one span per query. Item text (names, notes, comments, evidence) never goes on a span, a metric or a log line.
+
+| Metric in Prometheus | Meaning |
+| --- | --- |
+| `taisks_tool_calls_total{tool,client,outcome}` | Tool calls; `outcome` is `ok` or a refusal code |
+| `taisks_tool_duration_seconds` | Time handling a call |
+| `taisks_sweep_last_success_seconds` | When the once-a-minute sweep last finished; the liveness signal |
+| `taisks_items_open`, `taisks_items_untriaged`, `taisks_tags_pending` | Counts taken by the sweep |
+| `taisks_taps_total{result}` | Taps from the approval bot |
+| `taisks_auth_rejected_total` | Requests with no valid token |
+
+`k8s/prometheusrule.yaml` has the alerts: the sweep stopped, nothing reporting, a tag waiting a day, repeated bad tokens.

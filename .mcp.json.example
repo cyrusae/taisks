@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "taisks": {
+      "type": "http",
+      "url": "http://localhost:8000/mcp",
+      "headers": { "Authorization": "Bearer ${TAISKS_TOKEN}" }
+    }
+  }
+}

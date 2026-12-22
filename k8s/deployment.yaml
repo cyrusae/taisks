@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taisks
+  namespace: taisks-dev
+  labels:
+    app.kubernetes.io/name: taisks
+spec:
+  # Exactly one: MCP sessions live in the process's memory, so a second replica
+  # would not know the first one's sessions.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: taisks
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: taisks
+    spec:
+      # The builder makes amd64 images, and every node is amd64 today.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: taisks
+          # Skaffold replaces this with the tag it just built and pushed.
+          image: registry.dawnfire.casa/taisks
+          env:
+            # The Secret CloudNativePG generates for the taisks-db Cluster in
+            # this namespace; `uri` is a complete connection string.
+            - name: TAISKS_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: taisks-db-app
+                  key: uri
+            - name: TAISKS_TZ
+              value: America/Los_Angeles
+            # The approval bot. With these unset, proposals wait for the CLI.
+            - name: TAISKS_BOT_URL
+              value: http://rtfc.rtfc-dev.svc:8000
+            # Telemetry, the same contract as every app on the cluster: traces
+            # and metrics go to the Alloy pod on this node, which forwards to
+            # Tempo and Prometheus and adds the k8s.* attributes itself.
+            # OTEL_SERVICE_NAME=taisks is the image default.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://alloy.monitoring.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: http/protobuf
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: deployment.environment.name=dev
+            - name: OTEL_TRACES_SAMPLER
+              value: parentbased_always_on
+          envFrom:
+            # TAISKS_BOT_TOKEN and TAISKS_TAP_TOKEN (k8s/secret.example.yaml).
+            - secretRef:
+                name: taisks-secrets
+                optional: true
+          ports:
+            - name: http
+              containerPort: 8000
+          # Ready only while the database answers.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

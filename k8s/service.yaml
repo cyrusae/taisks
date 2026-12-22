@@ -1,0 +1,17 @@
+# ClusterIP only. Agents reach /mcp through port-forward in dev; the approval
+# bot reaches /approvals/taps from inside the cluster. When a public route is
+# added it must expose /mcp and nothing else.
+apiVersion: v1
+kind: Service
+metadata:
+  name: taisks
+  namespace: taisks-dev
+  labels:
+    app.kubernetes.io/name: taisks
+spec:
+  selector:
+    app.kubernetes.io/name: taisks
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
