@@ -3,38 +3,38 @@ health probes, and the background sweep. One process, one replica.
 
     uv run uvicorn taisks.app:create_app --factory --port 8000
 
-Every request to /mcp needs a client token (taisks.clients). The token's client
-name is the identity stamped on what the call writes; nothing the model says
-about itself is used.
+Every request to /mcp needs a bearer token: an OAuth access token (taisks.oauth:
+the owner approved the connection on a card) or a client token made by hand
+(taisks.clients). Either way the name stamped on what the call writes comes from
+the credential; nothing the model says about itself is used.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hmac
+import html
 import json
 import logging
 import os
-import time
 from contextlib import asynccontextmanager
 
 import anyio
 from mcp import types
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.lowlevel.server import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from psycopg_pool import ConnectionPool
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from taisks import approvals, bot, clients, db, errors, store, telemetry, tools
+from taisks import approvals, bot, db, errors, oauth, store, telemetry, tools
 from taisks.errors import Refusal
 
 log = logging.getLogger("taisks.app")
 
 SWEEP_SECONDS = 60
-TOKEN_CACHE_SECONDS = 30
-OPEN_PATHS = ("/healthz", "/readyz", "/approvals/taps")
 
 
 class State:
@@ -42,46 +42,8 @@ class State:
         self.pool = pool
         self.bot = approval_bot
         self.tap_token = os.environ.get("TAISKS_TAP_TOKEN") or None
-        self._tokens: dict[str, tuple[float, clients.Client | None]] = {}
-
-    def client_for(self, token: str) -> clients.Client | None:
-        """Look a token up, remembering the answer briefly so a burst of tool
-        calls is one query. A revoked token stops working within that window."""
-        cached = self._tokens.get(token)
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
-        with self.pool.connection() as conn:
-            found = clients.lookup(conn, token)
-        if len(self._tokens) > 500:
-            self._tokens.clear()
-        self._tokens[token] = (time.monotonic() + TOKEN_CACHE_SECONDS, found)
-        return found
-
-
-class ClientAuth:
-    """ASGI middleware: no valid client token, no MCP. The client it finds is put
-    on the request scope, which is how a tool handler learns who is calling."""
-
-    def __init__(self, app, state: State):
-        self.app = app
-        self.state = state
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] in OPEN_PATHS:
-            return await self.app(scope, receive, send)
-        header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
-        token = header[7:].strip() if header[:7].lower() == "bearer " else ""
-        client = await anyio.to_thread.run_sync(self.state.client_for, token) if token else None
-        if client is None:
-            telemetry.AUTH_REJECTED.add(1)
-            response = JSONResponse(
-                {"error": "A taisks client token is required: Authorization: Bearer <token>."},
-                status_code=401,
-                headers={"WWW-Authenticate": 'Bearer realm="taisks"'},
-            )
-            return await response(scope, receive, send)
-        scope["taisks.client"] = client
-        await self.app(scope, receive, send)
+        # Where clients reach this server. OAuth metadata is built from it.
+        self.public_url = os.environ.get("TAISKS_PUBLIC_URL", "http://localhost:8000").rstrip("/")
 
 
 def _result(body: dict, is_error: bool = False) -> types.CallToolResult:
@@ -95,12 +57,15 @@ def _result(body: dict, is_error: bool = False) -> types.CallToolResult:
 
 
 def _actor(ctx) -> tuple[store.Actor, dict[str, str]]:
+    """Who is calling, from the token the SDK's auth layer verified."""
     request: Request | None = ctx.request
-    client: clients.Client | None = request.scope.get("taisks.client") if request else None
-    if client is None:  # stdio or a transport with no HTTP request: not offered
+    token = getattr(request.scope.get("user"), "access_token", None) if request else None
+    claims = getattr(token, "claims", None)
+    if not claims:  # stdio or a transport with no HTTP request: not offered
         raise Refusal(errors.FORBIDDEN, "This connection carries no client credential.")
     session = request.headers.get("mcp-session-id")
-    return store.Actor(client.name, session, client.can_write), dict(request.headers)
+    actor = store.Actor(claims["actor"], session, bool(claims["can_write"]))
+    return actor, dict(request.headers)
 
 
 def build_server(state: State) -> Server:
@@ -172,6 +137,22 @@ def sweep_once(state: State) -> dict:
         counts = store.sweep(conn, int(os.environ.get("TAISKS_ARCHIVE_DAYS", "30")))
     with state.pool.connection() as conn:
         cards = approvals.catch_up(conn, state.bot)
+    with state.pool.connection() as conn:
+        lapsed = oauth.expire(conn)
+    for grant in lapsed:  # say so on the card; best effort
+        if state.bot and grant["message_id"]:
+            try:
+                state.bot.put_status(
+                    grant["message_id"],
+                    {
+                        **oauth.outcome(grant),
+                        "channel_id": grant["channel_id"],
+                        "request_id": grant["id"],
+                        "content_hash": grant["content_hash"],
+                    },
+                )
+            except bot.BotError:
+                pass
     telemetry.swept(counts)
     if counts["archived"] or cards["posted"] or cards["updated"]:
         telemetry.record("sweep", "sweep did some work", **counts, **cards)
@@ -192,6 +173,35 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
     owns_pool = pool is None
     state = State(pool or db.pool(), approval_bot or bot.from_env())
     server = build_server(state)
+    provider = oauth.Provider(state.pool, state.bot, state.public_url)
+
+    async def wait_page(request: Request) -> HTMLResponse:
+        """Where the browser waits while the owner answers the card."""
+
+        def look() -> dict:
+            with state.pool.connection() as conn:
+                return conn.execute(
+                    "SELECT g.confirm, g.status, c.name FROM oauth_grant g "
+                    "JOIN oauth_client c ON c.client_id = g.client_id WHERE g.wait_key = %s",
+                    (request.path_params["key"],),
+                ).fetchone()
+
+        grant = await anyio.to_thread.run_sync(look)
+        if grant is None:
+            return HTMLResponse("<p>This sign-in link is not valid.</p>", status_code=404)
+        page = WAIT_PAGE.replace("{{client}}", html.escape(grant["name"] or "A client"))
+        return HTMLResponse(
+            page.replace("{{confirm}}", grant["confirm"]),
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    async def wait_status(request: Request) -> JSONResponse:
+        def poll() -> dict:
+            with state.pool.connection() as conn:
+                return oauth.poll(conn, request.path_params["key"])
+
+        answer = await anyio.to_thread.run_sync(poll)
+        return JSONResponse(answer, headers={"Cache-Control": "no-store"})
 
     async def healthz(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})
@@ -218,6 +228,8 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
 
         def apply() -> dict:
             with state.pool.connection() as conn:
+                if str(tap.get("request_id", "")).startswith("conn-"):
+                    return oauth.handle_tap(conn, tap)
                 return approvals.handle_tap(conn, tap)
 
         outcome = await anyio.to_thread.run_sync(apply)
@@ -236,10 +248,29 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
         # Every request carries a bearer token and browsers are not clients, so the
         # Host/Origin check (for unauthenticated localhost servers) is off.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        # The SDK serves the OAuth endpoints (/authorize, /token, /register, /revoke
+        # and the .well-known metadata) and guards /mcp; taisks.oauth decides.
+        auth=AuthSettings(
+            issuer_url=state.public_url,
+            resource_server_url=state.public_url + "/mcp",
+            required_scopes=["read"],
+            # taisks issues and checks its own tokens; hand-made client tokens
+            # name no resource.
+            validate_token_resource=False,
+            scopes_supported=oauth.SCOPES,
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True, valid_scopes=oauth.SCOPES, default_scopes=oauth.SCOPES
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+        ),
+        token_verifier=provider,
+        auth_server_provider=provider,
         custom_starlette_routes=[
             Route("/healthz", healthz),
             Route("/readyz", readyz),
             Route("/approvals/taps", taps, methods=["POST"]),
+            Route("/oauth/wait/{key}", wait_page),
+            Route("/oauth/wait/{key}/status", wait_status),
         ],
     )
     sessions = app.router.lifespan_context
@@ -262,6 +293,42 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
                 state.pool.close()
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(ClientAuth, state=state)
     app.state.taisks = state
     return app
+
+
+WAIT_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>taisks: waiting for approval</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 30rem; margin: 15vh auto; padding: 0 1.25rem;
+         color: #1c1c1c; background: #fafaf7; }
+  @media (prefers-color-scheme: dark) { body { color: #eee; background: #161616; } }
+  .code { font: 600 3rem/1 ui-monospace, monospace; letter-spacing: .2em; margin: 1.5rem 0; }
+  .quiet { opacity: .7; font-size: .9rem; }
+</style></head><body>
+<h1>Waiting for approval</h1>
+<p><strong>{{client}}</strong> wants to connect to taisks. A card has been sent to the
+approval channel. Approve it only if it shows this code:</p>
+<p class="code">{{confirm}}</p>
+<p id="state" class="quiet">Waiting for an answer…</p>
+<script>
+  const state = document.getElementById("state");
+  const words = {
+    expired: "Nobody answered in time. Close this page and start the sign-in again.",
+    continued: "This sign-in has already continued in a browser. You can close this page.",
+    unknown: "This sign-in link is not valid.",
+  };
+  async function check() {
+    let answer;
+    try { answer = await (await fetch(location.pathname + "/status", {cache: "no-store"})).json(); }
+    catch (error) { return setTimeout(check, 4000); }
+    if (answer.redirect) { state.textContent = "Answered. Returning…"; location.replace(answer.redirect); return; }
+    if (answer.status === "pending") return setTimeout(check, 2000);
+    state.textContent = words[answer.status] || answer.status;
+  }
+  check();
+</script>
+</body></html>
+"""

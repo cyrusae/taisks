@@ -23,6 +23,10 @@ from tests.test_approvals import FakeBot, tap
 @pytest.fixture
 def server(conn, dsn, monkeypatch):
     monkeypatch.setenv("TAISKS_TAP_TOKEN", "tap-secret")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setenv("TAISKS_PUBLIC_URL", f"http://127.0.0.1:{port}")
     tokens = {
         "duet": clients.add(conn, "duet", True),
         "code": clients.add(conn, "claude-code", True),
@@ -30,9 +34,6 @@ def server(conn, dsn, monkeypatch):
     }
     pool = ConnectionPool(dsn, min_size=1, max_size=4, kwargs={"row_factory": dict_row}, open=True)
     bot = FakeBot()
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
     config = uvicorn.Config(service.create_app(pool, bot), port=port, log_level="warning")
     running = uvicorn.Server(config)
     thread = threading.Thread(target=running.run, daemon=True)

@@ -16,7 +16,8 @@ A prototype that runs locally and in a container. It has not run on the cluster.
 | Tag approvals through [rtfc](../rtfc) | Caller side written and tested against a stand-in bot. The card validates against rtfc's contract models and renders with rtfc's code. Not run against a live bot: rtfc needs a `[callers.taisks]` entry first |
 | Telemetry | Spans and metrics confirmed with the console exporter in the container. Nothing has reached Alloy, Tempo or Prometheus |
 | Deployment | Dev manifests and a Skaffold config exist and are unrun. They expect the `taisks-db` CloudNativePG Cluster, which does not exist yet |
-| Not built | OAuth and the public endpoint, Discord quick capture and notifications, the glance view, connecting Duet (handoff steps 7 to 10) |
+| OAuth sign-in | Written and tested locally, including with the MCP SDK's own OAuth client (discovery, registration, PKCE, refresh). Not tried with claude.ai: that needs the public route |
+| Not built | The public route itself, Discord quick capture and notifications, the glance view, connecting Duet (handoff steps 7 to 10) |
 
 ## What it does
 
@@ -80,7 +81,35 @@ Finishing an `external` item needs `evidence`: what was seen, and where.
 
 ## Clients and attribution
 
-Every request to `/mcp` needs a bearer token. Tokens belong to named clients, and the name is what gets stamped on what the client writes (`created_by`, `updated_by`, comment authors). Nothing a model says about itself is used.
+Every request to `/mcp` needs a bearer token, and the name stamped on what the call writes (`created_by`, `updated_by`, comment authors) comes from that credential. Nothing a model says about itself is used. There are two kinds of credential.
+
+### Signing in over OAuth
+
+For clients that reach taisks over the public endpoint (claude.ai, the phone app, Duet). There is no password and no login page: you approve each connection on a card from the approval bot.
+
+1. The client finds the sign-in endpoints from the `401` it gets, and registers itself. Registering gives access to nothing.
+2. It opens your browser at `/authorize`. taisks posts a card and shows the browser a waiting page with a four-digit code.
+3. The card shows the same code, the name the connection will write as, and where the browser will be sent back to. If the codes match and you started this sign-in, tap **Approve**, **Read only** or **Deny**.
+4. The waiting page returns the browser to the client, which swaps a one-time code for tokens.
+
+The check code is what ties the card to the browser in front of you. A sign-in someone else started produces a card too, but its code will not match anything you are looking at.
+
+- **Name.** A connection writes as the client's registered name, lowercased with hyphens: "Claude Code" becomes `claude-code`. The name is the client's own claim, which is why the card shows it as *client says*; approving the card is what accepts it.
+- **Scopes.** `read` and `write`. Read only grants `read` whatever the client asked for.
+- **Lifetimes.** A card can be answered for 10 minutes. Access tokens last an hour, refresh tokens 90 days, and each refresh replaces both.
+- **Limits.** At most three sign-ins wait at once, because each one pings you.
+- **`TAISKS_PUBLIC_URL`** must be the address clients use (`https://…`, no trailing slash); the sign-in metadata is built from it.
+
+```sh
+uv run python -m taisks.clients connections                 # waiting and live
+uv run python -m taisks.clients disconnect conn-1a2b…       # tokens stop within 30 seconds
+uv run python -m taisks.clients allow conn-1a2b… [--read-only]   # answer without the bot
+uv run python -m taisks.clients deny conn-1a2b…
+```
+
+### Client tokens
+
+For anything inside the cluster or on your own machine, where a browser sign-in is more trouble than it is worth.
 
 ```sh
 uv run python -m taisks.clients add claude-code --write   # prints the token once
@@ -88,8 +117,6 @@ uv run python -m taisks.clients add glance                # read-only
 uv run python -m taisks.clients list
 uv run python -m taisks.clients revoke claude-code        # takes effect within 30 seconds
 ```
-
-This stands in for OAuth, which comes with the public endpoint. The name is a plain column, so an OAuth client's registered name fills the same place.
 
 ## The vocabulary (owner only)
 
@@ -150,6 +177,7 @@ src/taisks/
   tools.py          tool names, descriptions and schemas; dispatch to the store
   app.py            the service: /mcp, client auth, /approvals/taps, probes, the sweep
   approvals.py      the tag-approval card, taps, and keeping cards current
+  oauth.py          sign-in by approval card: attempts, codes, tokens
   bot.py            HTTP client for rtfc
   clients.py        client tokens (CLI)
   tags.py           the owner's vocabulary commands (CLI)
@@ -166,7 +194,7 @@ k8s/                dev manifests for taisks-dev, and the alert rules
 1. The `taisks-db` CloudNativePG Cluster, which generates the `taisks-db-app` Secret the Deployment reads its connection string from.
 2. Optionally the `taisks-secrets` Secret (`k8s/secret.example.yaml`) for the approval bot.
 
-Run one replica only: MCP sessions are held in memory. The Service has no Ingress. When a public route is added it must expose `/mcp` and nothing else, because `/approvals/taps` is for the bot alone.
+Run one replica only: MCP sessions are held in memory. The Service has no Ingress. When a public route is added it must expose `/mcp`, `/authorize`, `/token`, `/register`, `/revoke`, `/oauth/wait/` and `/.well-known/`, and must not expose `/approvals/taps`, which is for the bot alone.
 
 Commands that need the database run in the pod: `kubectl -n taisks-dev exec deploy/taisks -- python -m taisks.tags pending`.
 

@@ -4,6 +4,16 @@
     uv run python -m taisks.clients revoke claude-code
     uv run python -m taisks.clients list
 
+Connections made by signing in over OAuth (taisks.oauth) are managed here too:
+
+    uv run python -m taisks.clients connections
+    uv run python -m taisks.clients allow conn-1a2b3c4d5e6f7a8b [--read-only]
+    uv run python -m taisks.clients deny conn-1a2b3c4d5e6f7a8b
+    uv run python -m taisks.clients disconnect conn-1a2b3c4d5e6f7a8b
+
+`allow` and `deny` answer a waiting sign-in without the approval bot. Check the
+code against the browser's waiting page first, as you would on a card.
+
 The name is what gets stamped on everything the client writes (created_by,
 updated_by, comment authors), so pick the name you want to read there.
 """
@@ -67,6 +77,12 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--write", action="store_true", help="may create and change items")
     sub.add_parser("revoke").add_argument("name")
     sub.add_parser("list")
+    sub.add_parser("connections")
+    allow = sub.add_parser("allow")
+    allow.add_argument("id")
+    allow.add_argument("--read-only", action="store_true")
+    sub.add_parser("deny").add_argument("id")
+    sub.add_parser("disconnect").add_argument("id")
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)
@@ -79,12 +95,46 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Token for {args.name} (shown once):\n{token}")
         elif args.cmd == "revoke":
             print("revoked" if revoke(conn, args.name) else "no such active client")
-        else:
+        elif args.cmd == "list":
             for row in conn.execute("SELECT * FROM client ORDER BY name"):
                 state = (
                     "revoked" if row["revoked_at"] else ("write" if row["can_write"] else "read")
                 )
                 print(f"{row['name']:24} {state}")
+        else:
+            from taisks import oauth  # here, so the token commands need nothing from it
+
+            if args.cmd == "connections":
+                oauth.expire(conn)
+                rows = conn.execute(
+                    "SELECT * FROM oauth_grant WHERE status IN ('pending', 'approved') "
+                    "ORDER BY created_at"
+                ).fetchall()
+                for row in rows:
+                    access = "write" if row["can_write"] else "read"
+                    state = (
+                        f"waiting, code {row['confirm']}" if row["status"] == "pending" else access
+                    )
+                    print(
+                        f"{row['id']}  {row['actor']:20} {state:22} {row['created_at']:%Y-%m-%d %H:%M}"
+                    )
+                if not rows:
+                    print("No connections.")
+            elif args.cmd in ("allow", "deny"):
+                action = (
+                    "deny" if args.cmd == "deny" else ("read_only" if args.read_only else "approve")
+                )
+                done = oauth.decide(conn, args.id, action)
+                changed = "" if done["changed"] else " (already; nothing changed)"
+                print(f"{args.id}: {done['status']}{changed}")
+            else:
+                gone = oauth.disconnect(conn, args.id)
+                print(
+                    f"{gone['actor']} disconnected; its tokens stop working within 30 seconds."
+                    if gone
+                    else "No such live connection."
+                )
+            conn.commit()
     return 0
 
 

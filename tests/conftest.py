@@ -35,7 +35,7 @@ def conn(dsn):
     with psycopg.connect(dsn, row_factory=dict_row) as c:
         c.execute(
             "TRUNCATE item, tag, item_tag, item_blocker, comment, session_read, tag_proposal, "
-            "client RESTART IDENTITY CASCADE"
+            "client, oauth_token, oauth_grant, oauth_client RESTART IDENTITY CASCADE"
         )
         for path, flat in [("email", True), ("research", False), ("research/lab", False),
                            ("research/lab/widget", False), ("homelab", False)]:  # fmt: skip
@@ -54,3 +54,7 @@ def duet() -> store.Actor:
 @pytest.fixture
 def code() -> store.Actor:
     return store.Actor("claude-code", "s-code")
+
+
+# The running-server fixture lives with the end-to-end tests; other test files use it too.
+from tests.test_app import server  # noqa: F401

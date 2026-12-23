@@ -1,6 +1,6 @@
 # ClusterIP only. Agents reach /mcp through port-forward in dev; the approval
 # bot reaches /approvals/taps from inside the cluster. When a public route is
-# added it must expose /mcp and nothing else.
+# added it must not expose /approvals/taps (README, "On the cluster").
 apiVersion: v1
 kind: Service
 metadata:
