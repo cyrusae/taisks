@@ -23,8 +23,10 @@ dev/...). Activity tags are flat; combine, never nest. A tag you need that does 
 exist goes through propose_tag, which Cyrus approves; expect that to be rare.
 - Something outside his control that other work waits on (a reply, the wifi) is its \
 own item with kind external, and the waiting item lists it in blocked_by.
-- Read before you change: a change is refused if this session has not read the item \
-or the item changed since. The refusal carries the current state, so merge and retry.
+- Read before you change. Every item you are shown carries a seen value; send it \
+back as seen when you change a field, remove a blocker or finish the item. The change \
+is refused if the item has changed since, and the refusal carries the current state \
+and its seen, so merge and retry.
 - Finishing is finish_item, not an edit. Finishing an external item needs evidence \
 of what was actually seen.
 - Nothing can be deleted. To retire an item, finish it as dropped.
@@ -36,10 +38,11 @@ _REF = {"type": "string", "description": "The item's ref, such as T-45."}
 _TAGS = {"type": "array", "items": {"type": "string"}}
 _REFS = {"type": "array", "items": {"type": "string"}}
 _DAY = "YYYY-MM-DD, or relative to today in Cyrus's time zone: today, tomorrow, P3D, P2W."
-_IF_VERSION = {
-    "type": "integer",
-    "description": "Rarely needed. The version you last saw; overrides the version "
-    "this session is recorded as having read.",
+_SEEN = {
+    "type": "string",
+    "description": "The seen value from your latest read of this item (view_item, its "
+    "search_items row, or the item returned by your last save). Proves which version "
+    "you are changing. Copy it exactly; never write one yourself.",
 }
 
 
@@ -53,9 +56,9 @@ TOOLS: list[dict] = [
         "read_only": True,
         "description": (
             "Find items. Returns compact rows (ref, name, kind, tags, day, blocked, "
-            "version), never notes: use view_item for one item in full. A bare call "
-            "returns every open item. Filters combine with AND. Reading rows counts as "
-            "reading those items, so you can change them afterwards."
+            "seen), never notes: use view_item for one item in full. A bare call "
+            "returns every open item. Filters combine with AND. A row's seen value is "
+            "what you send back to change that item."
         ),
         "schema": {
             "view": {
@@ -142,9 +145,10 @@ TOOLS: list[dict] = [
             "Creating: name is required; tags and blocked_by are plain lists.\n"
             "Changing: lists change through add_tags, remove_tags, add_blocked_by and "
             "remove_blocked_by, so another agent's additions survive yours. Changing a "
-            "field or removing a blocker needs this session to have read the item's "
-            "current version (view_item or a search row); otherwise it is refused with "
-            "the current state attached, which then counts as read.\n"
+            "field or removing a blocker needs seen: the value from your latest read of "
+            "the item. Without it, or if the item changed since, the call is refused "
+            "with the current state and its seen attached. Adding tags or blockers "
+            "needs no seen.\n"
             "Refused, with nothing saved: a tag that is not in the vocabulary (close "
             "matches are listed), a blocking loop, watch on a task.\n"
             "To finish an item use finish_item. To add to its history use comment_item."
@@ -197,7 +201,7 @@ TOOLS: list[dict] = [
                 "type": "boolean",
                 "description": "Change only. True reopens a finished item (not an archived one).",
             },
-            "if_version": _IF_VERSION,
+            "seen": _SEEN,
         },
     },
     {
@@ -207,8 +211,7 @@ TOOLS: list[dict] = [
             "unblocked and are returned. dropped: it will not happen; items waiting on "
             "it are NOT freed but flagged as needing a decision, and are returned so you "
             "can bring them to Cyrus or replan. An external item needs evidence: what "
-            "was seen, and where. Needs this session to have read the item's current "
-            "version."
+            "was seen, and where. Needs seen: the value from your latest read of the item."
         ),
         "schema": {
             "ref": _REF,
@@ -223,7 +226,7 @@ TOOLS: list[dict] = [
                 'was observed: "reply arrived in Gmail thread ...", "Cyrus said so in '
                 'chat". "It has been a week" is not evidence.',
             },
-            "if_version": _IF_VERSION,
+            "seen": _SEEN,
         },
         "required": ["ref"],
     },
@@ -340,7 +343,7 @@ def dispatch(conn, actor: Actor, name: str, args: dict) -> dict:
             args["ref"],
             args.get("outcome") or "done",
             args.get("evidence"),
-            args.get("if_version"),
+            args.get("seen"),
         )
     if name == "comment_item":
         return store.comment_item(conn, actor, args["ref"], args["body"])

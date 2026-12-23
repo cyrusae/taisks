@@ -125,8 +125,8 @@ def test_stale_write_bounces_with_the_current_state(conn, duet, code):
     )
     assert refusal.item["note"] == "she is away until Jan 4" and "duet" in refusal.message
     refused(errors.STALE_VERSION, store.finish_item, conn, code, "T-1")
-    # An explicit version overrides what the session is recorded as having read.
-    store.save_item(conn, code, {"ref": "T-1", "name": "y", "if_version": 2})
+    # The receipt from the refusal overrides what the session is recorded as having read.
+    store.save_item(conn, code, {"ref": "T-1", "name": "y", "seen": refusal.item["seen"]})
 
 
 def test_add_only_changes_and_comments_need_no_read(conn, duet, code):
@@ -148,11 +148,26 @@ def test_add_only_changes_and_comments_need_no_read(conn, duet, code):
             {"ref": "T-1", "remove_blocked_by": ["T-2"]})  # fmt: skip
 
 
-def test_no_session_means_nothing_counts_as_read(conn, duet):
-    make(conn, duet, name="a")
-    nobody = store.Actor("stateless")
-    store.view_item(conn, nobody, "T-1")
-    refused(errors.NOT_READ, store.save_item, conn, nobody, {"ref": "T-1", "name": "b"})
+def test_a_client_with_no_session_sends_back_what_it_saw(conn, duet):
+    """Claude Code speaks the stateless MCP protocol: no session id at all."""
+    cc = store.Actor("claude-code")
+    seen = make(conn, cc, name="a")["seen"]
+    assert seen == store.search_items(conn, cc)["items"][0]["seen"]
+    refusal = refused(errors.NOT_READ, store.save_item, conn, cc, {"ref": "T-1", "name": "b"})
+    assert f'seen: "{seen}"' in refusal.message  # told exactly what to send
+    store.save_item(conn, cc, {"ref": "T-1", "name": "b", "seen": seen})
+
+    # The old receipt is now stale, and says so; the refusal hands over the new one.
+    refusal = refused(errors.STALE_VERSION, store.finish_item, conn, cc, "T-1", "done", None, seen)
+    assert refusal.item["seen"] != seen and refusal.item["seen"] in refusal.message
+    # A receipt cannot be made up, or borrowed from another item.
+    refused(errors.INVALID, store.save_item, conn, cc, {"ref": "T-1", "name": "c", "seen": "2"})
+    refused(errors.INVALID, store.finish_item, conn, cc, "T-1", "done", None, "2.deadbeef")
+    other = make(conn, cc, name="other")["seen"]
+    refused(errors.INVALID, store.save_item, conn, cc, {"ref": "T-1", "name": "c", "seen": other})
+    store.finish_item(conn, cc, "T-1", seen=refusal.item["seen"])
+    # Adding to a list still needs nothing.
+    store.save_item(conn, cc, {"ref": "T-2", "add_tags": ["homelab"]})
 
 
 def test_null_clears_and_left_out_keeps(conn, duet):

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import base64
 import difflib
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -397,8 +399,6 @@ def propose_tag(
 
 
 def _hash_proposal(path: str, note: str | None, doc: str | None) -> str:
-    import hashlib
-
     canonical = json.dumps(
         {"doc": doc, "note": note, "path": path},
         sort_keys=True,
@@ -472,6 +472,20 @@ def decide_tag(conn: psycopg.Connection, path: str, approve: bool, *, by: str, v
 
 # ------------------------------------------------------------------ reading items
 
+_secrets: dict[str, bytes] = {}
+
+
+def seen_token(conn: psycopg.Connection, item_id: int, version: int) -> str:
+    """A receipt for having been shown this version of this item. A client with
+    no session sends it back on a version-checked write (migrations/0002)."""
+    database = conn.info.dbname + "@" + str(conn.info.host)
+    if database not in _secrets:
+        row = conn.execute("SELECT value FROM setting WHERE key = 'seen_secret'").fetchone()
+        _secrets[database] = row["value"].encode()
+    mac = hmac.new(_secrets[database], f"{item_id}:{version}".encode(), hashlib.sha256)
+    return f"{version}.{mac.hexdigest()[:8]}"
+
+
 _ROW = """
     SELECT s.id, s.name, s.kind, s.day, s.triaged, s.version, s.outcome, s.blocked,
            s.blocker_dropped,
@@ -482,7 +496,7 @@ _ROW = """
 """
 
 
-def _compact(row: dict) -> dict:
+def _compact(conn: psycopg.Connection, row: dict) -> dict:
     """A search row: enough to pick an item, not its note."""
     out = {
         "ref": ref_of(row["id"]),
@@ -491,7 +505,7 @@ def _compact(row: dict) -> dict:
         "tags": row["tags"],
         "day": _iso(row["day"]),
         "blocked": row["blocked"],
-        "version": row["version"],
+        "seen": seen_token(conn, row["id"], row["version"]),
     }
     if row["blocker_dropped"]:
         out["blocker_dropped"] = True  # needs a decision: see view_item
@@ -506,7 +520,7 @@ def _rows(conn: psycopg.Connection, ids: list[int]) -> list[dict]:
     if not ids:
         return []
     rows = conn.execute(_ROW + " WHERE s.id = ANY(%s) ORDER BY s.id", (ids,)).fetchall()
-    return [_compact(r) for r in rows]
+    return [_compact(conn, r) for r in rows]
 
 
 def _record_reads(conn: psycopg.Connection, actor: Actor, seen: list[tuple[int, int]]) -> None:
@@ -562,6 +576,7 @@ def _full(conn: psycopg.Connection, item_id: int, comments: bool = False) -> dic
             if row["outcome"] != "done"
         ],
         "version": row["version"],
+        "seen": seen_token(conn, row["id"], row["version"]),
         "created_by": row["created_by"],
         "created_at": _iso(row["created_at"]),
         "updated_by": row["updated_by"],
@@ -737,7 +752,7 @@ def search_items(
     ).fetchall()
     page = rows[:size]
     _record_reads(conn, actor, [(r["id"], r["version"]) for r in page])
-    result: dict = {"today": now.isoformat(), "items": [_compact(r) for r in page]}
+    result: dict = {"today": now.isoformat(), "items": [_compact(conn, r) for r in page]}
     if len(rows) > size:
         last = page[-1]
         token = json.dumps([_iso(last["day"]), last["id"]])
@@ -778,7 +793,7 @@ UPDATE_KEYS = SINGLE_KEYS | {
     "add_blocked_by",
     "remove_blocked_by",
     "reopen",
-    "if_version",
+    "seen",
 }
 
 
@@ -898,11 +913,20 @@ def _saved(conn: psycopg.Connection, actor: Actor, item_id: int, notes: list[str
     return result
 
 
-def _expected_version(conn: psycopg.Connection, actor: Actor, item_id: int, explicit) -> int | None:
-    if explicit is not None:
-        if not isinstance(explicit, int) or isinstance(explicit, bool):
-            raise Refusal(errors.INVALID, "if_version must be a whole number.")
-        return explicit
+def _expected_version(conn: psycopg.Connection, actor: Actor, item_id: int, seen) -> int | None:
+    """The version the caller last saw: from the `seen` it sent, else from what
+    its session is recorded as having read."""
+    if seen is not None:
+        version, _, _ = str(seen).partition(".")
+        if not version.isdigit() or not hmac.compare_digest(
+            str(seen), seen_token(conn, item_id, int(version))
+        ):
+            raise Refusal(
+                errors.INVALID,
+                f"That seen value was not issued for {ref_of(item_id)}. Copy seen exactly "
+                "from your latest read of the item (view_item, or its search_items row).",
+            )
+        return int(version)
     if not actor.read_key:
         return None
     row = conn.execute(
@@ -912,29 +936,35 @@ def _expected_version(conn: psycopg.Connection, actor: Actor, item_id: int, expl
     return row["version"] if row else None
 
 
-def _check_version(conn: psycopg.Connection, actor: Actor, row: dict, explicit) -> None:
+def _check_version(conn: psycopg.Connection, actor: Actor, row: dict, seen) -> None:
     """You can't change what you haven't read, or what changed since you read it."""
-    expected = _expected_version(conn, actor, row["id"], explicit)
+    expected = _expected_version(conn, actor, row["id"], seen)
     if expected == row["version"]:
         return
     current = _full(conn, row["id"])
-    seen = (row["id"], row["version"])
+    shown = (row["id"], row["version"])
     ref = ref_of(row["id"])
+    # A client with a session has now read it. One without must send the receipt.
+    again = (
+        "Its current state is attached and now counts as read: check it, then send "
+        "the change again."
+        if actor.read_key and seen is None
+        else "Its current state is attached: check it, then send the change again with "
+        f'seen: "{current["seen"]}".'
+    )
     if expected is None:
         raise Refusal(
             errors.NOT_READ,
-            f"This session has not read {ref}, so nothing was changed. Its current state "
-            "is attached and now counts as read: check it, then send the change again.",
+            f"{ref} has not been read here, so nothing was changed. {again}",
             item=current,
-            seen=seen,
+            seen=shown,
         )
     raise Refusal(
         errors.STALE_VERSION,
-        f"{ref} changed since this session read it (version {expected} then, "
-        f"{row['version']} now; last changed by {row['updated_by']}). Nothing was changed. "
-        "Its current state is attached and now counts as read: merge, then send again.",
+        f"{ref} changed since you read it (version {expected} then, {row['version']} now; "
+        f"last changed by {row['updated_by']}). Nothing was changed. {again}",
         item=current,
-        seen=seen,
+        seen=shown,
     )
 
 
@@ -1018,7 +1048,7 @@ def _update(conn: psycopg.Connection, actor: Actor, args: dict) -> dict:
     remove_tags = [norm_tag(t) for t in _list(args.get("remove_tags"), "remove_tags")]
 
     if SINGLE_KEYS & set(args) or reopen or remove_blockers:
-        _check_version(conn, actor, row, args.get("if_version"))
+        _check_version(conn, actor, row, args.get("seen"))
 
     notes: list[str] = []
     changed = any(new[key] != row[key] for key in SINGLE_KEYS)
@@ -1096,7 +1126,7 @@ def finish_item(
     ref: object,
     outcome: str = "done",
     evidence: object = None,
-    if_version: object = None,
+    seen: object = None,
 ) -> dict:
     """Finish an item as done or dropped, and say what that did to the items
     waiting on it: done frees them, dropped flags them for a decision."""
@@ -1126,7 +1156,7 @@ def finish_item(
             item=_full(conn, item_id),
             seen=(item_id, row["version"]),
         )
-    _check_version(conn, actor, row, if_version)
+    _check_version(conn, actor, row, seen)
 
     waiting = [
         r["item_id"]

@@ -11,6 +11,7 @@ A prototype that runs locally and in a container. It has not run on the cluster.
 | | State |
 | --- | --- |
 | Schema, the seven tools, version tracking, blocking, tag rules | Written, with tests against a real Postgres (`uv run pytest`) |
+| Claude Code as a client | Driven headless against a local server: filing, tagging from the vocabulary, changing and finishing all worked |
 | MCP over streamable HTTP | Tested end to end with the MCP SDK's own client, including from the built image |
 | Tag approvals through [rtfc](../rtfc) | Caller side written and tested against a stand-in bot. The card validates against rtfc's contract models and renders with rtfc's code. Not run against a live bot: rtfc needs a `[callers.taisks]` entry first |
 | Telemetry | Spans and metrics confirmed with the console exporter in the container. Nothing has reached Alloy, Tempo or Prometheus |
@@ -47,9 +48,16 @@ Nothing deletes. The spec says "eight tools" and lists these seven.
 
 ### Versions
 
-Every item has a version that goes up on each change. The server records, per MCP session, the version of every item that session was shown: by `view_item`, in a `search_items` row, in the answer to its own save, or attached to a refusal. Changing a field, removing a blocker and finishing are checked against that record, so an agent never types a version. A session that has not read the item gets `not_read`; one that read an older version gets `stale_version`. Both carry the current state and count as a read, so sending the same call again works if the agent still means it. Adding tags or blockers, commenting and creating are never checked. `if_version` overrides the record.
+Every item has a version that goes up on each change. Changing a field, removing a blocker and finishing are checked: the caller must show it has seen the current version. Adding tags or blockers, commenting and creating are never checked.
 
-A session is the client's name plus the `Mcp-Session-Id` header. A client that reconnects gets a new session and has read nothing, which costs it one extra call. Read records older than a week are forgotten.
+There are two ways to show it, because clients differ:
+
+- **A read receipt.** Every item a tool returns carries `seen`, such as `3.590f5d4c`: the version and a keyed hash of it. The caller sends it back as `seen` on a checked write. A receipt can only come from a real read, so a model cannot invent one, and one for an older version is refused as stale.
+- **Session memory.** When the client has an MCP session (an `Mcp-Session-Id` header), the server also records every item that session was shown, and a checked write with no `seen` uses that record. Records older than a week are forgotten.
+
+The spec designed only the second. It does not work for Claude Code, which speaks MCP protocol 2026-07-28: that version is stateless and sends no session id, so there is nothing to key a memory on (tested 2026-12-22 with Claude Code 2.1.357). The receipt works for every client. It replaces the spec's `if_version`.
+
+A caller that has not seen the item gets `not_read`; one that saw an older version gets `stale_version`. Both carry the current state and its `seen`, so one more call succeeds if the agent still means it. In practice an agent in a long conversation sends the `seen` from its earlier read, which is exactly the check wanted: tested with a resumed Claude Code conversation (no refusal) and a fresh one (refused once, then through).
 
 ### Blocking
 
