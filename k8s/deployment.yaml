@@ -42,6 +42,10 @@ spec:
                   key: uri
             - name: TAISKS_TZ
               value: America/Los_Angeles
+            # The address clients use; OAuth sign-in metadata is built from it.
+            # In dev that is Skaffold's port-forward.
+            - name: TAISKS_PUBLIC_URL
+              value: http://localhost:8000
             # The approval bot. With these unset, proposals wait for the CLI.
             - name: TAISKS_BOT_URL
               value: http://rtfc.rtfc-dev.svc:8000

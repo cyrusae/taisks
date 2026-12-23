@@ -782,6 +782,35 @@ def _blockers_of(conn: psycopg.Connection, ids: list[int]) -> list[dict]:
     ]
 
 
+def glance(conn: psycopg.Connection) -> dict:
+    """What a wall display or widget needs, in one read: Today, Ask about, and
+    what is holding things up. Names only; no notes, and nothing counts as read."""
+    nobody = Actor("glance")
+
+    def rows(view: str) -> list[dict]:
+        found = search_items(conn, nobody, view=view, limit=PAGE_MAX)["items"]
+        return [
+            {
+                k: row[k]
+                for k in ("ref", "name", "kind", "tags", "day", "blocker_dropped")
+                if k in row
+            }
+            for row in found
+        ]
+
+    blocked = search_items(conn, nobody, view="blocked", limit=PAGE_MAX)
+    names = {row["ref"]: row["name"] for row in blocked["items"]}
+    return {
+        "today_is": today().isoformat(),
+        "today": rows("today"),
+        "ask_about": rows("ask_about"),
+        "blocked": [
+            {**b, "holds_up": [{"ref": r, "name": names.get(r, "")} for r in b["holds_up"]]}
+            for b in blocked.get("blockers", [])
+        ],
+    }
+
+
 # ------------------------------------------------------------------ writing items
 
 CREATE_KEYS = {"name", "kind", "note", "doc", "day", "tags", "blocked_by", "watch", "triaged"}

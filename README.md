@@ -17,7 +17,8 @@ A prototype that runs locally and in a container. It has not run on the cluster.
 | Telemetry | Spans and metrics confirmed with the console exporter in the container. Nothing has reached Alloy, Tempo or Prometheus |
 | Deployment | Dev manifests and a Skaffold config exist and are unrun. They expect the `taisks-db` CloudNativePG Cluster, which does not exist yet |
 | OAuth sign-in | Written and tested locally, including with the MCP SDK's own OAuth client (discovery, registration, PKCE, refresh). Not tried with claude.ai: that needs the public route |
-| Not built | The public route itself, Discord quick capture and notifications, the glance view, connecting Duet (handoff steps 7 to 10) |
+| Glance view | `GET /glance.json` serves the data; nothing renders it yet |
+| Not built | The public route itself, Discord quick capture and notifications, a page or widget for the glance view, connecting Duet |
 
 ## What it does
 
@@ -117,6 +118,10 @@ uv run python -m taisks.clients add glance                # read-only
 uv run python -m taisks.clients list
 uv run python -m taisks.clients revoke claude-code        # takes effect within 30 seconds
 ```
+
+### The glance view
+
+`GET /glance.json` with any valid token returns Today, Ask about and what is holding things up, in one read, for a dashboard or widget. Names, tags and days only; never notes. Give the display a read-only client token.
 
 ## The vocabulary (owner only)
 

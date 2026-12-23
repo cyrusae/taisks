@@ -243,6 +243,25 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
         )
         return JSONResponse(outcome)
 
+    async def glance(request: Request) -> JSONResponse:
+        """Today, Ask about and Blocked as JSON, for a dashboard or widget. Takes
+        any valid token (a read-only client token is the right one to give it)."""
+        given = request.headers.get("authorization", "")
+        token = given[7:].strip() if given[:7].lower() == "bearer " else ""
+        if not token or await provider.verify_token(token) is None:
+            return JSONResponse(
+                {"error": "A token is required: Authorization: Bearer <token>."},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="taisks"'},
+            )
+
+        def read() -> dict:
+            with state.pool.connection() as conn:
+                return store.glance(conn)
+
+        body = await anyio.to_thread.run_sync(read)
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
     app = server.streamable_http_app(
         host="0.0.0.0",
         # Every request carries a bearer token and browsers are not clients, so the
@@ -269,6 +288,7 @@ def create_app(pool: ConnectionPool | None = None, approval_bot: bot.Bot | None 
             Route("/healthz", healthz),
             Route("/readyz", readyz),
             Route("/approvals/taps", taps, methods=["POST"]),
+            Route("/glance.json", glance),
             Route("/oauth/wait/{key}", wait_page),
             Route("/oauth/wait/{key}/status", wait_status),
         ],

@@ -126,6 +126,12 @@ def test_end_to_end(server):
             _, tags = await duet.call("list_tags", under="dev")
             assert tags["tags"][0]["status"] == "approved"
 
+        # The glance view: one read for a dashboard, any valid token, names only.
+        assert httpx2.get(url + "/glance.json").status_code == 401
+        reader_auth = {"Authorization": f"Bearer {tokens['reader']}"}
+        glance = httpx2.get(url + "/glance.json", headers=reader_auth).json()
+        assert set(glance) == {"today_is", "today", "ask_about", "blocked"}
+
         async with Agent(url, tokens["reader"]) as reader:
             failed, found = await reader.call("search_items", view="anytime")
             assert not failed and [i["ref"] for i in found["items"]] == ["T-1"]

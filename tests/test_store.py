@@ -300,3 +300,56 @@ def test_sweep_archives_old_finished_items(conn, duet):
 def test_nesting_under_an_activity_tag_points_at_the_tag_itself(conn, duet):
     refusal = refused(errors.UNKNOWN_TAG, make, conn, duet, name="x", tags=["email/lab"])
     assert "activity tag" in refusal.message and refusal.suggestions[0]["path"] == "email"
+
+
+def test_glance(conn, duet):
+    make(conn, duet, name="wifi is back", kind="external", day="today")
+    make(conn, duet, name="reflash the switch", blocked_by=["T-1"], day="today", note="secret")
+    make(conn, duet, name="email the lab", day="today", tags=["email"])
+    seen = store.glance(conn)
+    assert [i["ref"] for i in seen["today"]] == ["T-3"] and seen["today"][0]["tags"] == ["email"]
+    assert [i["ref"] for i in seen["ask_about"]] == ["T-1"]
+    assert seen["blocked"] == [
+        {
+            "ref": "T-1",
+            "name": "wifi is back",
+            "state": "open",
+            "holds_up": [{"ref": "T-2", "name": "reflash the switch"}],
+        }
+    ]
+    assert "secret" not in str(seen) and "seen" not in seen["today"][0]
+
+
+def test_two_writers_racing_on_one_read(dsn, conn, duet, code):
+    """Both read version 1 and write at the same moment: exactly one wins, and the
+    other is told the item changed. The row lock decides, not luck."""
+    import threading
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    seen = make(conn, duet, name="contested")["seen"]
+    conn.commit()
+    results: list[str] = []
+    gate = threading.Barrier(2)
+
+    def write(actor, name):
+        with psycopg.connect(dsn, row_factory=dict_row) as other:
+            gate.wait()
+            try:
+                store.save_item(other, actor, {"ref": "T-1", "name": name, "seen": seen})
+                results.append("saved")
+            except Refusal as refusal:
+                other.rollback()
+                results.append(refusal.code)
+
+    threads = [
+        threading.Thread(target=write, args=(duet, "duet's name")),
+        threading.Thread(target=write, args=(code, "code's name")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == ["saved", errors.STALE_VERSION]
+    assert store.view_item(conn, duet, "T-1")["version"] == 2
