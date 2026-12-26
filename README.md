@@ -33,7 +33,7 @@ A prototype that runs locally and in a container. It has not run on the cluster.
 | `search_items` | Compact rows by view (`today`, `ask_about`, `anytime`, `upcoming`, `blocked`, `untriaged`), `tags_all`, `tags_any`, kind, day range and text. Paginated |
 | `view_item` | One item in full, with both directions of blocking, the docs its tags point at, and its latest comments |
 | `list_tags` | The vocabulary with scope notes, most recently used first; dormant tags hidden unless asked for |
-| `save_item` | Create (no `ref`) or change (with `ref`). Left out keeps a field; `null` clears it. Lists change through `add_*` and `remove_*` |
+| `save_item` | Create (no `ref`) or change (with `ref`). Left out keeps a field; `null` clears it. Lists change through `add_*` and `remove_*`; part of a note through `note_edit` and `note_append` |
 | `finish_item` | Finish as `done` or `dropped`, and report what that freed or flagged |
 | `comment_item` | Append to an item's log. Never edited |
 | `propose_tag` | Ask the owner for a new tag. It is usable at once and comes off its items if rejected |
@@ -60,6 +60,15 @@ There are two ways to show it, because clients differ:
 The spec designed only the second. It does not work for Claude Code, which speaks MCP protocol 2026-07-28: that version is stateless and sends no session id, so there is nothing to key a memory on (tested 2026-12-22 with Claude Code 2.1.357). The receipt works for every client. It replaces the spec's `if_version`.
 
 A caller that has not seen the item gets `not_read`; one that saw an older version gets `stale_version`. Both carry the current state and its `seen`, so one more call succeeds if the agent still means it. In practice an agent in a long conversation sends the `seen` from its earlier read, which is exactly the check wanted: tested with a resumed Claude Code conversation (no refusal) and a fresh one (refused once, then through).
+
+### Changing part of a note
+
+Sub-steps live in the note as a Markdown checklist, so the commonest note change is ticking one line. Two arguments do that without resending the note:
+
+- `note_edit: {"old": "- [ ] book the room", "new": "- [x] book the room"}` replaces one piece of text. `old` must appear exactly once in the note as it is now.
+- `note_append` adds a line at the end.
+
+Neither needs `seen`. The `old` text being there, once, shows the caller has read the part it is changing, so two agents ticking different lines both succeed. If `old` is gone the call is refused as `stale_version` with the current note attached; if it appears more than once, as `invalid`. Sending `note` replaces the whole note and is version-checked like any field.
 
 ### Blocking
 

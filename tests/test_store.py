@@ -353,3 +353,55 @@ def test_two_writers_racing_on_one_read(dsn, conn, duet, code):
         thread.join()
     assert sorted(results) == ["saved", errors.STALE_VERSION]
     assert store.view_item(conn, duet, "T-1")["version"] == 2
+
+
+def test_two_agents_tick_different_lines_of_one_checklist(conn, duet, code):
+    make(conn, duet, name="trip", note="- [ ] book the room\n- [ ] email the host")
+    # Neither has to send seen, and the second edit lands on the first one's result.
+    stateless = store.Actor("claude-code")
+    tick_room = {"old": "- [ ] book the room", "new": "- [x] book the room"}
+    store.save_item(conn, stateless, {"ref": "T-1", "note_edit": tick_room})
+    saved = store.save_item(
+        conn,
+        code,
+        {
+            "ref": "T-1",
+            "note_edit": {"old": "[ ] email", "new": "[x] email"},
+            "note_append": "- [ ] pack",
+        },
+    )["item"]
+    assert saved["note"] == "- [x] book the room\n- [x] email the host\n- [ ] pack"
+    assert saved["version"] == 3 and saved["updated_by"] == "claude-code"
+
+    # The text is no longer there: refused, with the note as it now is.
+    refusal = refused(
+        errors.STALE_VERSION, store.save_item, conn, duet, {"ref": "T-1", "note_edit": tick_room}
+    )
+    assert "- [x] book the room" in refusal.item["note"]
+    # Matching more than once is refused too.
+    refusal = refused(
+        errors.INVALID,
+        store.save_item,
+        conn,
+        duet,
+        {"ref": "T-1", "note_edit": {"old": "[x]", "new": "[ ]"}},
+    )
+    assert "2 times" in refusal.message
+    refused(
+        errors.INVALID, store.save_item, conn, duet, {"ref": "T-1", "note": "x", "note_append": "y"}
+    )
+    refused(errors.INVALID, store.save_item, conn, duet, {"ref": "T-1", "note_append": "y" * 2000})
+    refused(errors.INVALID, store.save_item, conn, duet, {"ref": "T-1", "note_edit": {"old": "x"}})
+    refused(errors.INVALID, make, conn, duet, name="new", note_append="x")
+    # Appending to an item with no note starts one; a field change beside it is still checked.
+    make(conn, duet, name="bare")
+    assert store.save_item(conn, stateless, {"ref": "T-2", "note_append": "- [ ] first"})["item"][
+        "note"
+    ] == ("- [ ] first")
+    refused(
+        errors.NOT_READ,
+        store.save_item,
+        conn,
+        stateless,
+        {"ref": "T-2", "note_append": "x", "day": "today"},
+    )

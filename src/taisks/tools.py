@@ -147,8 +147,9 @@ TOOLS: list[dict] = [
             "remove_blocked_by, so another agent's additions survive yours. Changing a "
             "field or removing a blocker needs seen: the value from your latest read of "
             "the item. Without it, or if the item changed since, the call is refused "
-            "with the current state and its seen attached. Adding tags or blockers "
-            "needs no seen.\n"
+            "with the current state and its seen attached. Adding tags or blockers, "
+            "and changing part of the note with note_edit or note_append, need no "
+            "seen.\n"
             "Refused, with nothing saved: a tag that is not in the vocabulary (close "
             "matches are listed), a blocking loop, watch on a task.\n"
             "To finish an item use finish_item. To add to its history use comment_item."
@@ -193,6 +194,22 @@ TOOLS: list[dict] = [
             },
             "tags": {**_TAGS, "description": "Create only. Paths from list_tags."},
             "blocked_by": {**_REFS, "description": "Create only. Refs of items this waits on."},
+            "note_edit": {
+                "type": "object",
+                "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+                "required": ["old", "new"],
+                "additionalProperties": False,
+                "description": "Change only. Replace one piece of the note: old is the "
+                "exact text there now and must appear once; new replaces it. The way to "
+                'tick a checklist line: {"old": "- [ ] book the room", "new": "- [x] book '
+                'the room"}. Needs no seen. Not together with note.',
+            },
+            "note_append": {
+                "type": "string",
+                "description": "Change only. Add text on a new line at the end of the "
+                "note, such as another checklist step. Needs no seen. Not together with "
+                "note. For progress and findings, use comment_item instead.",
+            },
             "add_tags": {**_TAGS, "description": "Change only."},
             "remove_tags": {**_TAGS, "description": "Change only."},
             "add_blocked_by": {**_REFS, "description": "Change only."},

@@ -823,6 +823,8 @@ UPDATE_KEYS = SINGLE_KEYS | {
     "remove_blocked_by",
     "reopen",
     "seen",
+    "note_edit",
+    "note_append",
 }
 
 
@@ -997,6 +999,65 @@ def _check_version(conn: psycopg.Connection, actor: Actor, row: dict, seen) -> N
     )
 
 
+def _patch_note(conn: psycopg.Connection, row: dict, note: str | None, args: dict) -> str | None:
+    """Apply note_edit and note_append to the note as it is now (the row is locked).
+
+    Neither is version-checked. An edit names the exact text it replaces, and that
+    text being there, once, is the proof the caller has read the part it is
+    changing; so two agents ticking different lines of a checklist both succeed.
+    An append cannot disturb anything already there.
+    """
+    edit, append = args.get("note_edit"), args.get("note_append")
+    if edit is None and append is None:
+        return note
+    ref = ref_of(row["id"])
+    if "note" in args:
+        raise Refusal(
+            errors.INVALID,
+            "Send note to replace the whole note, or note_edit / note_append to change "
+            "part of it, not both.",
+        )
+    if edit is not None:
+        if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
+            raise Refusal(errors.INVALID, 'note_edit is {"old": "...", "new": "..."}.')
+        old, new = edit["old"], edit["new"]
+        if not isinstance(old, str) or not isinstance(new, str) or not old:
+            raise Refusal(errors.INVALID, "note_edit needs old (not empty) and new, both text.")
+        found = (note or "").count(old)
+        seen = (row["id"], row["version"])
+        if found == 0:
+            raise Refusal(
+                errors.STALE_VERSION,
+                f"note_edit: that old text is not in {ref}'s note as it is now, so nothing "
+                "was changed. The current note is attached; copy the text to replace "
+                "from it exactly.",
+                item=_full(conn, row["id"]),
+                seen=seen,
+            )
+        if found > 1:
+            raise Refusal(
+                errors.INVALID,
+                f"note_edit: that old text appears {found} times in {ref}'s note, so it is "
+                "not clear which to change. Nothing was changed. Include more of the "
+                "surrounding text so it matches once.",
+                item=_full(conn, row["id"]),
+                seen=seen,
+            )
+        note = note.replace(old, new)
+    if append is not None:
+        if not isinstance(append, str) or not append.strip():
+            raise Refusal(errors.INVALID, "note_append must be text and cannot be blank.")
+        note = f"{note.rstrip()}\n{append.strip()}" if note and note.strip() else append.strip()
+    note = note.strip()
+    if len(note) > NOTE_MAX:
+        raise Refusal(
+            errors.INVALID,
+            f"That would make the note {len(note)} characters; notes hold up to {NOTE_MAX}. "
+            "Put the long version in Notion and link it in doc.",
+        )
+    return note or None
+
+
 def save_item(conn: psycopg.Connection, actor: Actor, args: dict) -> dict:
     """No ref creates; a ref updates that item. Fields left out are not touched."""
     if args.get("ref") is None:
@@ -1072,6 +1133,7 @@ def _update(conn: psycopg.Connection, actor: Actor, args: dict) -> dict:
     # Validate everything before the version check, so one refusal names the
     # real problem and nothing is half-applied.
     new = {key: _field(args, key, row[key]) for key in SINGLE_KEYS}
+    new["note"] = _patch_note(conn, row, new["note"], args)
     _check_watch(new["kind"], new["watch"], _full(conn, item_id))
     add_tags = _resolve_tags(conn, _list(args.get("add_tags"), "add_tags"), "add_tags")
     remove_tags = [norm_tag(t) for t in _list(args.get("remove_tags"), "remove_tags")]
